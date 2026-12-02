@@ -14,6 +14,7 @@ import { tracePlan, verifyStats } from "../planning/audit.js";
 import { runPlan } from "../planning/run.js";
 import { comparePlansOnInput } from "./plan-comparison.js";
 import { compare, readTolerance } from "./compare.js";
+import { BorrowRunResult, executeBorrow, executeBorrowGraph, readBorrowRequest } from "./borrow.js";
 
 interface GraphVersion {
   graph: Graph;
@@ -140,6 +141,55 @@ export class Workbench {
       schemaVersion: 1, engine: ENGINE, graph: revision.graph, graphHash: revision.graphHash,
       inputId, planId: plan.id, outputsHash: digest(result.outputs), ...result,
     });
+  }
+
+  /**
+   * 进程内张量借用办理：宿主直接交出 TypedArray 视图作为图输入，并提供输出目标
+   * 区域；工作台按已登记的 inputId/planId（或直接给 graph）执行同一张图，把结果
+   * 事务化交付到目标。失败（校验、额度、数值、重叠冲突）时不改动任何宿主缓冲。
+   * 该入口不经过 JSON 契约，也不写入运行证据；可被同一宿主反复调用。
+   */
+  runBorrowed(value: unknown): BorrowRunResult {
+    const request = readBorrowRequest(value);
+    if (request.inputId !== undefined || request.planId !== undefined) {
+      demand(request.inputId !== undefined && request.planId !== undefined, "FORMAT",
+        "借用办理需要同时提供 inputId 与 planId");
+      const { bound, plan } = this.prepare(request.inputId, request.planId);
+      return executeBorrow(bound, plan, request);
+    }
+    demand(request.graph !== undefined, "FORMAT", "借用办理需要 inputId/planId 或 graph");
+    const graphValue = request.graph;
+    const isFullGraph = typeof graphValue === "object" && graphValue !== null
+      && "schemaVersion" in graphValue && "nodes" in graphValue;
+    const graph: Graph = isFullGraph
+      ? validateGraph(graphValue)
+      : this.getGraph(graphRef(graphValue)).graph;
+    return executeBorrowGraph(graph, request);
+  }
+
+  /** `runBorrowed` 的语义别名。 */
+  borrowRun(value: unknown): BorrowRunResult {
+    return this.runBorrowed(value);
+  }
+
+  /** `runBorrowed` 的简短别名，突出“借用”。 */
+  borrow(value: unknown): BorrowRunResult {
+    return this.runBorrowed(value);
+  }
+
+  /** `runBorrowed` 的另一常见命名。 */
+  runBorrow(value: unknown): BorrowRunResult {
+    return this.runBorrowed(value);
+  }
+
+  /** `runBorrowed` 的复数张量命名。 */
+  borrowTensors(value: unknown): BorrowRunResult {
+    return this.runBorrowed(value);
+  }
+
+  /** `runBorrowed` 的单数命名。 */
+  borrowTensor(value: unknown): BorrowRunResult {
+    return this.runBorrowed(value);
   }
 
   getRun(key: unknown): RunEvidence {

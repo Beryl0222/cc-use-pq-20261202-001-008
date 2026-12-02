@@ -36,6 +36,62 @@ HTTP 使用 `POST /v1/<操作>` 和 `application/json`。CLI 使用 `npm run --s
 
 请求失败使用 `{"error":{"code":"…","message":"…"}}`。任何预算拒绝都发生在计划登记之前。并发登记同一图版本时，相同内容可幂等重试。不同内容使用新版标识，旧记录仍按原来的图、输入和计划工作。执行数值失败不会保存成功证据。运行耗时是观测值，输出指纹仅依赖张量数据。
 
+HTTP 与 CLI 只承载 JSON 契约；推理调用方与工作台同进程时，还可以使用下文的[进程内张量借用](#进程内张量借用borrow)接口，直接在宿主的 `TypedArray` 视图上计算并把结果交付回宿主区域，全程不经过 JSON 序列化。
+
+## 进程内张量借用（Borrow）
+
+`Workbench` 除上表的 JSON 操作外，提供可被同一宿主反复调用的借用办理 `runBorrowed(request)`（别名 `borrowRun`、`borrow`、`runBorrow`、`borrowTensors`、`borrowTensor`）。它不写运行证据，也不改变文件与 HTTP 路径的 JSON 契约。
+
+请求以图输入名为键交出**借用视图**，以图输出名为键提供**交付目标**：
+
+```ts
+import { Workbench } from "./dist/src/workbench/workbench.js";
+
+const bench = new Workbench(".tensor-workbench");
+const graphRef = { id: "subtitle", version: "v1" };
+const input = bench.registerInput(graphRef, feed);
+const plan = bench.registerPlan(input.id, { budgetBytes: 32 * 1024 * 1024 });
+
+const features = new Float32Array([1, 2, -1, 1]);      // 宿主缓冲区
+const scoreOut = new Float32Array(4);
+const qualityOut = new Float32Array(2);
+
+const report = bench.runBorrowed({
+  inputId: input.id,
+  planId: plan.id,
+  borrows: {
+    // 视图 = dtype + 逻辑 shape + 宿主 TypedArray；
+    // offset 是相对 data[0] 的元素偏移（默认 0），strides 是各轴元素步长（默认行主序稠密步长）。
+    features: { dtype: "f32", shape: [2, 2], data: features },
+    // 切片/转置视图示例：宿主 [3,2] 稠密缓冲按 [2,3] 转置视图描述
+    // transposed: { dtype: "f32", shape: [2, 3], data: host32, strides: [1, 2] },
+  },
+  targets: {
+    score: { data: scoreOut }, // 目标默认按输出合同稠密写入，data 容量必须足够
+    preview: scoreOut,         // 目标也可以直接给裸 TypedArray
+    quality: { data: qualityOut },
+    // 目标同样支持 { data, offset, strides } 形式的非稠密交付布局
+  },
+  extraBytes: 4 * 1024 * 1024, // 本次允许工作台额外新建的张量内存（字节）
+});
+// 成功后 scoreOut / qualityOut 已持有各自输出；report.values 另带 JSON 同形结果便于断言。
+```
+
+也可以不走登记台账，直接传完整图：`bench.runBorrowed({ graph: <图定义>, borrows, targets, extraBytes, config })`；`graph` 为 `{id, version}` 时从记录目录读取。需要更底层时可从 `dist/src/workbench/borrow.js`（或 `dist/src/borrow.js`）导入 `borrowTensors(bound, plan, request)`、`executeBorrow`、`BorrowSession`/`createBorrowSession(bench)` 与全部类型，构建会生成声明文件。
+
+**数值解释与物化披露。** 连续（规范稠密步长且边界合法）的借用视图直接以 `subarray` 零拷贝喂给内核，省掉整份输入复制，报告中 `borrows.<名>.mode` 为 `"direct"`、`chargedBytes` 为 0。可合法访问的非连续视图（切片、转置等任意元素步长）按逻辑坐标逐个取值、物化为连续稠密副本后执行，数值语义与 JSON 路径完全一致；此时 `mode` 为 `"materialized"`，`chargedBytes` 为副本字节，`reason` 说明不能直接借用的原因，顶层 `materialized` 与 `notes` 汇总本次额外物化。
+
+**按实际字节位置判别名。** 每个视图都按 `ArrayBuffer`、`TypedArray.byteOffset`、元素宽度与各轴步长枚举实际占用的字节区间；`report.aliases` 给出缓冲分组、输入—目标字节相交（`inputTargetAliases`）、目标间重叠（`targetOverlaps`）以及同一缓冲上范围不相交的视图对（`disjointSharing`）。同一块底层存储但范围不相交的视图互不阻挡，也不会被复制。
+
+**别名与重叠的安全交付。** 所有内核都在工作台私有的计划槽与暂存区中运行，借用的宿主输入只读；整图全部算子成功、且重叠一致性校验通过后，才第一次写宿主目标。因此：
+
+- 目标区域与仍有消费者的输入共用字节时，不会在内核里就地覆盖输入（避免改掉后一分支的输入）；计算在私有缓冲完成，再事务交付，`outputs.<名>.aliasedInputs` 与 `reason` 披露该情况。
+- 多个目标字节重叠时，只有重叠范围内所有待写入字节逐字节一致才成功；不一致抛 `OVERLAP` 且不写任何目标。一致时各目标仍分别写入自己完整的逻辑输出。
+- 输出直接引用借入的根输入、且其目标与该输入别名时，工作台保留一份私有结果副本再交付（`commit: "reserve-copy"`，计入 `deliveryReserveBytes`），杜绝边读边写。
+- 任何办理失败——非法视图、容量不足、额度拒绝、算子 `NUMERIC`、重叠冲突——都不会改动调用方已交出的任何缓冲；尤其是前一个算子结果已算出、后一个算子数值失败时，目标也保持调用前内容。失败后宿主可立即用原数据或新数据再次调用。
+
+**本次额度。** `extraBytes` 默认 32 MiB、上限 256 MiB。无论借用了多少外部空间，只有工作台本次新建的张量内存计入额度：图常量物化（`constantsBytes`）、非稠密输入副本（`materializedInputsBytes`）、计划缓冲槽（`slotsBytes`）、内核暂存（`scratchBytes`）和为保证交付保留的副本（`deliveryReserveBytes`），合计为 `memory.chargedBytes`；宿主借用与目标空间只在 `memory.externalBytes` 中观测，不占额度。额度不足抛 `BUDGET`，`details` 含 `allowanceBytes`、`chargedBytes` 与分项。借用相关错误码还包括 `FORMAT`（描述/参数非法）、`SHAPE`（形状、秩、步长、越界或目标容量不足）、`DTYPE`（精度不符）、`INPUT`/`TARGET`（名称缺失或多余）、`OVERLAP`（重叠写入不一致）与 `NUMERIC`（内核数值失败，规则同 JSON 运行）。
+
 ## 图与数值
 
 图协议版本为 `schemaVersion: 1`。图和输入的完整示例见 `fixtures/subtitle.json`。每个张量使用 `{dtype, shape, data}`，按行主序铺平，支持 `f32`、`f64` 和形状为 `[]` 的标量。每轴至少有一个元素，最多六轴，每个张量最多 1,048,576 个元素。输入声明的形状可以包含符号，同一符号在同一次绑定中必须处处一致。图描述用 `null` 表示依赖广播结果、尚无法预定的维度。索引、名称和参数在登记或绑定时校验，每个输入均须提供。
