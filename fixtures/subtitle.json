@@ -1,0 +1,22 @@
+{
+  "graph": {
+    "schemaVersion": 1,
+    "id": "subtitle",
+    "version": "v1",
+    "inputs": {"features": {"dtype": "f32", "shape": ["batch", 2]}},
+    "constants": {
+      "weights": {"dtype": "f32", "shape": [2, 2], "data": [2, 0, 0, 1]},
+      "bias": {"dtype": "f32", "shape": [2], "data": [1, -1]}
+    },
+    "nodes": [
+      {"id": "project", "op": "matmul", "args": ["features", "weights"]},
+      {"id": "logits", "op": "add", "args": ["project", "bias"]},
+      {"id": "clip", "op": "relu", "args": ["logits"]},
+      {"id": "quality", "op": "sum", "args": ["logits"], "axis": -1},
+      {"id": "score", "op": "softmax", "args": ["clip"], "axis": -1},
+      {"id": "unused", "op": "relu", "args": ["features"]}
+    ],
+    "outputs": {"score": "score", "preview": "score", "quality": "quality"}
+  },
+  "feed": {"features": {"dtype": "f32", "shape": [2, 2], "data": [1, 2, -1, 1]}}
+}
